@@ -39,12 +39,32 @@ def posemb_sincos_2d(h, w, width, temperature=10_000.0, dtype=np.float32):
   pe = np.concatenate([np.sin(x), np.cos(x), np.sin(y), np.cos(y)], axis=1)
   return np.asarray(pe, dtype)[None, :, :]
 
+# Aylin patch
+def _pick_device():
+  """Choose a valid device on this machine."""
+  if torch.backends.mps.is_available():
+    return torch.device("mps")
+  elif torch.cuda.is_available():
+    return torch.device("cuda")
+  else:
+    return torch.device("cpu")
+# end of Aylin patch
 
 class TRecViTBlock(nn.Module):
-  """A block proposed by https://arxiv.org/abs/2412.14294."""
+  """A block proposed by https://arxiv.org/abs/2412.14294.
 
-  def __init__(self, depth, width, num_heads, lru_width, dtype, device):
+  Aylin patch:
+  - `device` is now optional. We auto-select mps/cpu/etc.
+  - We avoid hardcoding CUDA so it runs on Apple Silicon.
+  """
+
+  def __init__(self, depth, width, num_heads, lru_width, dtype, device=None):
     super().__init__()
+    if device is None:
+        device = _pick_device()
+    self.device = device
+    self.dtype = dtype
+
     self.ssm_block = tapnext_lru_modules.ResidualBlock(
         width=width,
         mlp_expanded_width=width * 4,
@@ -60,7 +80,7 @@ class TRecViTBlock(nn.Module):
         hidden_dim=width,
         attention_dropout=0.0,
         dropout=0.0,
-    )
+    ).to(self.device, dtype=self.dtype)
 
   def forward(self, x, cache=None, use_linear_scan=True):
     b, t, n, _ = x.shape
@@ -82,7 +102,12 @@ class TAPNextTrackingState:
 
 
 class TAPNext(nn.Module):
-  """TAPNext implementation in pytorch."""
+  """TAPNext implementation in pytorch.
+    Aylin patch:
+  - Added `device` arg.
+  - Removed hardcoded `device='cuda'`.
+  - Ensure modules/params live on mps/cpu when CUDA is not available.
+  """
 
   def __init__(
       self,
@@ -93,8 +118,17 @@ class TAPNext(nn.Module):
       lru_width=768,
       depth=12,
       use_checkpointing=False,
+      device=None,
   ):
     super().__init__()
+    
+    # --- device handling (Aylin patch) ---
+    if device is None:
+      device = _pick_device()
+    self.device = device
+    self.dtype = torch.float32
+    # -------------------------------------
+
     self.width = width
     self.patch_size = patch_size
     self.use_checkpointing = use_checkpointing
@@ -105,7 +139,8 @@ class TAPNext(nn.Module):
         out_channels=self.width,
         kernel_size=self.patch_size,
         stride=self.patch_size,
-    )
+    ).to(self.device, dtype=self.dtype)
+
     self.blocks = nn.ModuleList([
         TRecViTBlock(
             depth=depth,
@@ -113,30 +148,32 @@ class TAPNext(nn.Module):
             num_heads=num_heads,
             lru_width=lru_width,
             dtype=torch.float32,
-            device='cuda',
+            device=self.device,
         )
         for _ in range(depth)
     ])
-    self.encoder_norm = nn.LayerNorm(self.width)
+    self.encoder_norm = nn.LayerNorm(self.width).to(self.device, dtype=self.dtype)
     self.mask_token = nn.Parameter(
-        torch.zeros((1, 1, 1, self.width)), requires_grad=True
+        torch.zeros((1, 1, 1, self.width), device=self.device, dtype=self.dtype), requires_grad=True
     )
     self.unknown_token = nn.Parameter(
-        torch.zeros((1, 1, self.width)), requires_grad=True
+        torch.zeros((1, 1, self.width), device=self.device, dtype=self.dtype), requires_grad=True
     )
     self.point_query_token = nn.Parameter(
-        torch.zeros((1, 1, 1, self.width)), requires_grad=True
+        torch.zeros((1, 1, 1, self.width), device=self.device, dtype=self.dtype), requires_grad=True
     )
     h = self.image_size[0] // self.patch_size[0]
     w = self.image_size[1] // self.patch_size[1]
     c = self.width
     self.image_pos_emb = nn.Parameter(
-        torch.zeros((1, h * w, c)), requires_grad=True
+        torch.zeros((1, h * w, c), device=self.device, dtype=self.dtype), requires_grad=True
     )
     self.register_buffer(
         'query_pos_embed',
         torch.tensor(
-            posemb_sincos_2d(self.image_size[0], self.image_size[1], c)
+            posemb_sincos_2d(self.image_size[0], self.image_size[1], c),
+            device=self.device,
+            dtype=self.dtype,
         ),
     )
     self.visible_head = nn.Sequential(
@@ -147,7 +184,7 @@ class TAPNext(nn.Module):
         nn.LayerNorm(256),
         nn.GELU(),
         nn.Linear(256, 1),
-    )
+    ).to(self.device)
     self.coordinate_head = nn.Sequential(
         nn.Linear(width, 256),
         nn.LayerNorm(256),
@@ -156,7 +193,7 @@ class TAPNext(nn.Module):
         nn.LayerNorm(256),
         nn.GELU(),
         nn.Linear(256, 512),
-    )
+    ).to(self.device)
 
   def embed_queries(self, timesteps, query_points):
     b, q, _ = query_points.shape
@@ -283,6 +320,7 @@ class TAPNext(nn.Module):
         )
       ssm_cache.append(ssm_cache_layer)
     x = self.encoder_norm(x)
+    preenc_tokens = video_tokens  # [b, t, n_patches, width] after lin_proj + pos emb
     video_tokens, point_tokens = x[:, :, : h * w, :], x[:, :, h * w :, :]
     return (
         *self.prediction_heads(point_tokens),
@@ -293,6 +331,8 @@ class TAPNext(nn.Module):
             else query_points,
             hidden_state=ssm_cache,
         ),
+        preenc_tokens,
+        video_tokens
     )
 
 torch.export.register_dataclass(TAPNextTrackingState)

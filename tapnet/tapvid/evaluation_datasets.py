@@ -529,7 +529,7 @@ def create_davis_dataset(
     else:
       raise ValueError(f'Unknown query mode {query_mode}.')
 
-    yield {'davis': converted}
+    yield {video_name: converted}
 
 
 def create_rgb_stacking_dataset(
